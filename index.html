@@ -13,6 +13,8 @@
   #gatewrap h1{font-size:1.6rem;margin:0 0 .3em}
   #gatewrap p{color:var(--mut);margin:0 0 1.4em}
   #gateform{display:flex;gap:.5rem}
+  .remember{display:flex;align-items:center;gap:.45rem;margin:.7rem 0 0;color:var(--mut);font-size:.9rem;cursor:pointer}
+  #forget{margin-left:auto}
   input[type=password]{flex:1;font-size:1rem;padding:.6rem .7rem;border:1px solid var(--line);border-radius:6px;background:var(--card);color:var(--fg)}
   button{font-size:1rem;padding:.6rem 1.1rem;border:1px solid var(--accent);border-radius:6px;background:var(--accent);color:#fff;cursor:pointer}
   button:disabled{opacity:.6;cursor:default}
@@ -58,6 +60,7 @@
       <input id="pass" type="password" placeholder="Passphrase" autocomplete="current-password" required>
       <button id="go" type="submit">Unlock</button>
     </form>
+    <label class="remember"><input id="remember" type="checkbox" checked> 이 기기에서 기억 · Remember on this device</label>
     <div id="err" role="alert"></div>
   </div>
 
@@ -65,6 +68,7 @@
     <div id="topbar">
       <button id="toctoggle" type="button">목차 ☰</button>
       <span id="pageinfo"></span>
+      <button id="forget" type="button" style="display:none" title="Remove the saved key from this browser">Forget device</button>
     </div>
     <div id="layout">
       <nav id="toc"></nav>
@@ -77,9 +81,32 @@
 const $ = id => document.getElementById(id);
 const b64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
 
-async function unlock(env, pass) {
-  const km = await crypto.subtle.importKey(
-    "raw", new TextEncoder().encode(pass), "PBKDF2", false, ["deriveKey"]);
+/* Remember this device: the PBKDF2 base key is a NON-EXTRACTABLE CryptoKey kept in this
+   browser's IndexedDB (one entry per site). No script can read the passphrase or key
+   bytes back; the browser can only re-derive the AES key with the payload's salt. */
+const RID = location.pathname.split("/")[1] || "site";
+const kdb = () => new Promise((res, rej) => {
+  const r = indexedDB.open("unlock-keys", 1);
+  r.onupgradeneeded = () => r.result.createObjectStore("k");
+  r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
+});
+async function kstore(mode, fn) {
+  try {
+    const db = await kdb();
+    return await new Promise(res => {
+      const t = db.transaction("k", mode), q = fn(t.objectStore("k"));
+      t.oncomplete = () => res(q && "result" in q ? q.result : true);
+      t.onerror = t.onabort = () => res(null);
+    });
+  } catch (e) { return null; }
+}
+const kget = () => kstore("readonly", s => s.get(RID));
+const kput = k => kstore("readwrite", s => s.put(k, RID));
+const kdel = () => kstore("readwrite", s => s.delete(RID));
+const baseKey = pass => crypto.subtle.importKey(
+  "raw", new TextEncoder().encode(pass), "PBKDF2", false, ["deriveKey"]);
+
+async function unlock(env, km) {
   const key = await crypto.subtle.deriveKey(
     { name: "PBKDF2", salt: b64(env.salt), iterations: env.iter, hash: "SHA-256" },
     km, { name: "AES-GCM", length: 256 }, false, ["decrypt"]);
@@ -198,10 +225,10 @@ $("gateform").addEventListener("submit", async e => {
   btn.disabled = true; btn.textContent = "Decrypting…";
   try {
     const env = await (await fetch("payload.json", { cache: "no-cache" })).json();
-    const data = await unlock(env, $("pass").value);
-    $("gatewrap").style.display = "none";
-    $("app").style.display = "block";
-    render(data);
+    const km = await baseKey($("pass").value);
+    const data = await unlock(env, km);
+    if ($("remember").checked) await kput(km); else await kdel();
+    open_(data);
   } catch (ex) {
     err.textContent = (ex && ex.name === "OperationError")
       ? "Wrong passphrase."
@@ -209,6 +236,42 @@ $("gateform").addEventListener("submit", async e => {
   } finally {
     btn.disabled = false; btn.textContent = "Unlock";
   }
+});
+
+function open_(data) {
+  $("gatewrap").style.display = "none";
+  $("app").style.display = "block";
+  $("pass").value = "";
+  render(data);
+  kget().then(k => { if (k) $("forget").style.display = ""; });
+}
+
+// Auto-unlock with a remembered key; a key that no longer decrypts is dropped.
+(async () => {
+  if (!window.crypto || !crypto.subtle) return;
+  const km = await kget();
+  if (!km) return;
+  const btn = $("go");
+  btn.disabled = true; btn.textContent = "Unlocking…";
+  try {
+    const env = await (await fetch("payload.json", { cache: "no-cache" })).json();
+    open_(await unlock(env, km));
+  } catch (ex) {
+    if (ex && ex.name === "OperationError") {
+      await kdel();
+      $("err").textContent = "The saved key no longer works (passphrase changed?). Enter it again.";
+    } else {
+      $("err").textContent = "Could not load the archive: " + (ex && ex.message ? ex.message : ex);
+    }
+  } finally {
+    btn.disabled = false; btn.textContent = "Unlock";
+  }
+})();
+
+$("forget").addEventListener("click", async () => {
+  await kdel();
+  $("forget").textContent = "Forgotten ✓";
+  $("forget").disabled = true;
 });
 </script>
 </body>
